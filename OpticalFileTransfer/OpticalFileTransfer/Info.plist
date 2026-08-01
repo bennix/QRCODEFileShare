@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_oft-xfer._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于在扫码握手后通过局域网高速传输文件。</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>用于在扫码握手后，通过低功耗蓝牙发现附近设备并直接传输所选文件。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>用于扫描对方握手二维码以建立局域网或蓝牙连接。</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+</dict>
+</plist>

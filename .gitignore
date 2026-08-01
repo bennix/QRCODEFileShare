@@ -1,0 +1,27 @@
+# macOS
+.DS_Store
+
+# Xcode
+DerivedData/
+.derivedData*/
+*.xcuserstate
+xcuserdata/
+*.ipa
+*.dmg
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+
+# IDE
+.idea/
+.vscode/
+
+# Local agent and generated data
+.cursor/
+.memsearch/
+.superpowers/
+dist/

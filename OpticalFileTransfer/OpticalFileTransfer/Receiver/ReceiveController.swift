@@ -1,0 +1,353 @@
+import Foundation
+import SwiftUI
+
+#if os(macOS)
+import AppKit
+#endif
+
+@Observable
+@MainActor
+final class ReceiveController: CameraBarcodeScannerDelegate {
+    var isScanning = false
+    var statusText = "扫描对方握手二维码，连通后通过局域网/蓝牙接收文件"
+    var errorMessage: String?
+    var phaseText = "空闲"
+    var sessionCode: String?
+    var transferProgress: Double = 0
+    var isComplete = false
+    var savedFileURL: URL?
+    var savedPathText: String?
+    var savedByteCount = 0
+    var fileName: String?
+    var lastRejectReason: String?
+    var receivedFileCount = 0
+
+    let scanner = CameraBarcodeScanner()
+    private let peer = PeerTransferSession()
+    private let lan = LANFileClient()
+    private let ble = BLEFileClient()
+    private var didJoin = false
+    private var pendingPayload: HandshakePayload?
+    /// "lan" | "peer" | "ble"
+    private var activeTransport: String?
+    /// Cancels delayed Multipeer tasks from a previous scan/switch.
+    private var joinEpoch: UInt64 = 0
+
+    init() {
+        scanner.delegate = self
+        peer.onEvent = { [weak self] event in
+            Task { @MainActor in self?.handlePeer(event) }
+        }
+        lan.onLog = { [weak self] message in
+            Task { @MainActor in
+                guard let self, !self.isComplete, self.activeTransport == nil || self.activeTransport == "lan" else { return }
+                self.statusText = message
+            }
+        }
+        lan.onProgress = { [weak self] value in
+            Task { @MainActor in self?.acceptProgress(value, transport: "lan", label: "局域网") }
+        }
+        lan.onFinished = { [weak self] url, name in
+            Task { @MainActor in self?.finish(url: url, name: name, transport: "lan", label: "局域网") }
+        }
+        lan.onFailed = { [weak self] message in
+            Task { @MainActor in
+                guard let self, !self.isComplete, self.activeTransport == nil else { return }
+                self.errorMessage = nil
+                self.statusText = "\(message) 继续低功耗蓝牙…"
+                self.phaseText = "低功耗蓝牙连接中"
+            }
+        }
+
+        ble.onLog = { [weak self] message in
+            Task { @MainActor in
+                guard let self, !self.isComplete else { return }
+                if self.activeTransport == nil || self.activeTransport == "ble" {
+                    self.statusText = message
+                }
+            }
+        }
+        ble.onProgress = { [weak self] value in
+            Task { @MainActor in self?.acceptProgress(value, transport: "ble", label: "低功耗蓝牙") }
+        }
+        ble.onFinished = { [weak self] url, name in
+            Task { @MainActor in self?.finish(url: url, name: name, transport: "ble", label: "低功耗蓝牙") }
+        }
+        ble.onFailed = { [weak self] message in
+            Task { @MainActor in
+                guard let self, !self.isComplete, self.activeTransport == nil else { return }
+                self.errorMessage = nil
+                self.statusText = "\(message) 尝试点对点备用…"
+                self.phaseText = "点对点备用"
+                if let sid = self.sessionCode {
+                    self.peer.startJoining(sessionCode: sid)
+                } else {
+                    self.didJoin = false
+                    self.errorMessage = message
+                }
+            }
+        }
+
+        try? ReceivedFileStore.ensureRootDirectory()
+        refreshReceivedCount()
+    }
+
+    func refreshReceivedCount() {
+        receivedFileCount = ReceivedFileStore.storedFileCount()
+    }
+
+    func deleteAllReceivedFiles() {
+        do {
+            let count = try ReceivedFileStore.deleteAll()
+            savedFileURL = nil
+            savedPathText = nil
+            savedByteCount = 0
+            fileName = nil
+            if isComplete {
+                isComplete = false
+                transferProgress = 0
+                phaseText = "空闲"
+            }
+            refreshReceivedCount()
+            errorMessage = nil
+            statusText = count == 0 ? "没有可删除的接收文件" : "已删除全部 \(count) 个接收文件"
+        } catch {
+            errorMessage = "删除失败：\(error.localizedDescription)"
+        }
+    }
+
+    func start() {
+        joinEpoch &+= 1
+        tearDownTransports()
+        scanner.clearAcceptanceState()
+
+        isComplete = false
+        errorMessage = nil
+        didJoin = false
+        pendingPayload = nil
+        activeTransport = nil
+        sessionCode = nil
+        transferProgress = 0
+        savedFileURL = nil
+        savedPathText = nil
+        savedByteCount = 0
+        fileName = nil
+        lastRejectReason = nil
+        phaseText = "扫描中"
+        isScanning = true
+        statusText = "扫描握手二维码… 通道切换后请扫最新二维码"
+        scanner.start()
+    }
+
+    func stop() {
+        joinEpoch &+= 1
+        scanner.stop()
+        isScanning = false
+        if !isComplete {
+            statusText = "已停止"
+            phaseText = "空闲"
+        }
+    }
+
+    func reset() {
+        joinEpoch &+= 1
+        stop()
+        tearDownTransports()
+        scanner.clearAcceptanceState()
+        didJoin = false
+        pendingPayload = nil
+        activeTransport = nil
+        sessionCode = nil
+        transferProgress = 0
+        isComplete = false
+        savedFileURL = nil
+        savedPathText = nil
+        savedByteCount = 0
+        fileName = nil
+        lastRejectReason = nil
+        errorMessage = nil
+        phaseText = "空闲"
+        statusText = "已重置，可重新扫码握手"
+    }
+
+    func rescan() {
+        start()
+    }
+
+    private func tearDownTransports() {
+        lan.stop()
+        peer.stop()
+        ble.stop()
+    }
+
+    func revealSavedFile() {
+        guard let url = savedFileURL else {
+            errorMessage = "没有可显示的已保存文件"
+            return
+        }
+#if os(macOS)
+        NSWorkspace.shared.activateFileViewerSelecting([url.absoluteURL])
+#else
+        statusText = "请使用「查看文件」预览，或通过分享导出"
+#endif
+    }
+
+    func openSavedFile() {
+        guard let url = savedFileURL else {
+            errorMessage = "没有可打开的已保存文件"
+            return
+        }
+#if os(macOS)
+        if !NSWorkspace.shared.open(url) {
+            errorMessage = "无法用默认应用打开该文件"
+        }
+#else
+        statusText = "请使用「查看文件」预览"
+#endif
+    }
+
+    func markExported(to url: URL) {
+        statusText = "已另存为：\(url.lastPathComponent)"
+    }
+
+    nonisolated func scanner(_ scanner: CameraBarcodeScanner, didDecode data: Data) {
+        Task { @MainActor in
+            self.handleScanned(data)
+        }
+    }
+
+    nonisolated func scanner(_ scanner: CameraBarcodeScanner, didFail error: Error) {
+        Task { @MainActor in
+            self.errorMessage = error.localizedDescription
+            self.isScanning = false
+        }
+    }
+
+    private func handleScanned(_ data: Data) {
+        guard !didJoin else { return }
+        let text = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .isoLatin1)
+            ?? ""
+        guard let payload = HandshakePayload.parse(text) else {
+            lastRejectReason = "不是握手码：\(text.prefix(28))"
+            return
+        }
+        guard payload.role == .sender else {
+            lastRejectReason = "请扫描发送端二维码"
+            return
+        }
+
+        joinEpoch &+= 1
+        let epoch = joinEpoch
+
+        didJoin = true
+        pendingPayload = payload
+        sessionCode = payload.sessionCode
+        activeTransport = nil
+        transferProgress = 0
+        lastRejectReason = nil
+        errorMessage = nil
+        scanner.stop()
+        isScanning = false
+
+        // Always tear down leftovers from the previous BLE/Wi‑Fi attempt.
+        tearDownTransports()
+
+        // Keep Multipeer off during BLE scan — it contends for the same radio.
+        _ = epoch
+        let hasLAN = payload.hostIPv4 != nil && (payload.hostPort ?? 0) > 0
+        if hasLAN, let ip = payload.hostIPv4, let port = payload.hostPort {
+            phaseText = "多通道连接中"
+            statusText = "已扫到 \(payload.sessionCode)。局域网 \(ip):\(port) + 蓝牙 OFT\(payload.sessionCode)…"
+            lan.connect(host: ip, port: port, sessionCode: payload.sessionCode)
+            ble.connect(sessionCode: payload.sessionCode)
+        } else {
+            phaseText = "低功耗蓝牙连接中"
+            statusText = "已扫到 \(payload.sessionCode)。查找蓝牙 OFT\(payload.sessionCode)…"
+            ble.connect(sessionCode: payload.sessionCode)
+        }
+    }
+
+    private func lockTransport(_ name: String, hard: Bool) {
+        if let active = activeTransport, active != name { return }
+        if activeTransport == nil {
+            activeTransport = name
+        }
+        guard hard else { return }
+        joinEpoch &+= 1 // cancel delayed Multipeer from this join
+        if name != "lan" { lan.stop() }
+        if name != "peer" { peer.stop() }
+        if name != "ble" { ble.stop() }
+    }
+
+    private func acceptProgress(_ value: Double, transport: String, label: String) {
+        guard !isComplete else { return }
+        if let active = activeTransport, active != transport { return }
+        // Soft-prefer a channel early; only hard-stop others after real progress
+        // so a flaky LAN probe doesn't kill BLE during Wi‑Fi switch.
+        lockTransport(transport, hard: value >= 0.2)
+        transferProgress = max(transferProgress, value)
+        phaseText = "\(label)接收中"
+        errorMessage = nil
+    }
+
+    private func finish(url: URL, name: String, transport: String, label: String) {
+        guard !isComplete else { return }
+        if let active = activeTransport, active != transport { return }
+        lockTransport(transport, hard: true)
+        transferProgress = 1
+        isComplete = true
+        savedFileURL = url
+        fileName = name
+        savedByteCount = (try? Data(contentsOf: url).count) ?? 0
+        savedPathText = ReceivedFileStore.displayPath(for: url)
+        statusText = "已通过\(label)保存 \(name)。再扫请等发送端显示“可再次扫码”。"
+        phaseText = "完成"
+        errorMessage = nil
+        refreshReceivedCount()
+        tearDownTransports()
+    }
+
+    private func handlePeer(_ event: PeerTransferEvent) {
+        switch event {
+        case .phase(let phase):
+            if isComplete || (activeTransport != nil && activeTransport != "peer") { return }
+            if activeTransport == nil, phase == .browsing || phase == .idle { return }
+            phaseText = describe(phase)
+            if case .connected = phase {
+                acceptProgress(0.02, transport: "peer", label: "点对点")
+            }
+            if case .transferring = phase {
+                acceptProgress(max(transferProgress, 0.05), transport: "peer", label: "点对点")
+            }
+            if case .failed = phase {
+                if activeTransport == nil {
+                    statusText = "点对点不可用，继续局域网/蓝牙…"
+                }
+            }
+        case .transferProgress(let value):
+            acceptProgress(value, transport: "peer", label: "点对点")
+        case .fileReceived(let url, let name):
+            finish(url: url, name: name, transport: "peer", label: "点对点")
+        case .log(let message):
+            if !isComplete, activeTransport == "peer" {
+                statusText = message
+            }
+        case .fileSent, .peersChanged:
+            break
+        }
+    }
+
+    private func describe(_ phase: PeerTransferPhase) -> String {
+        switch phase {
+        case .idle: "空闲"
+        case .advertising: "广播中"
+        case .browsing: "点对点查找中"
+        case .connecting: "点对点连接中"
+        case .connected: "已连接（点对点）"
+        case .transferring: "点对点接收中"
+        case .finished: "完成"
+        case .failed: "点对点失败"
+        }
+    }
+}
