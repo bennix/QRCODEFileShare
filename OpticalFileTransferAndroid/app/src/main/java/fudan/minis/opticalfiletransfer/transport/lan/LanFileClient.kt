@@ -1,6 +1,7 @@
 package fudan.minis.opticalfiletransfer.transport.lan
 
 import fudan.minis.opticalfiletransfer.protocol.FileEnvelope
+import fudan.minis.opticalfiletransfer.protocol.HandshakePayload
 import java.io.DataInputStream
 import java.io.EOFException
 import java.net.InetSocketAddress
@@ -16,13 +17,14 @@ class LanFileClient(
     private val connectTimeoutMillis: Int = 6_000,
     private val onProgress: (Double) -> Unit = {}
 ) {
-    fun receive(host: String, port: Int, sessionCode: String): ReceivedLanFile {
+    fun receive(host: String, port: Int, sessionCode: String, localSSID: String? = null): ReceivedLanFile {
         require(port in 1..65535)
         val socket = Socket()
         try {
             socket.connect(InetSocketAddress(host, port), connectTimeoutMillis)
             socket.soTimeout = connectTimeoutMillis
-            val hello = "OFTC${sessionCode.uppercase(Locale.US)}\n"
+            val encodedSSID = localSSID?.let(HandshakePayload::encodeSSID).orEmpty()
+            val hello = "OFTC${sessionCode.uppercase(Locale.US)}|$encodedSSID\n"
             socket.getOutputStream().apply {
                 write(hello.toByteArray(Charsets.UTF_8))
                 flush()

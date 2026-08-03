@@ -21,6 +21,9 @@ final class ReceiveController: CameraBarcodeScannerDelegate {
     var fileName: String?
     var lastRejectReason: String?
     var receivedFileCount = 0
+    var localSSID: String?
+    var remoteSSID: String?
+    var ssidMatchText = "尚未核验"
 
     let scanner = CameraBarcodeScanner()
     private let peer = PeerTransferSession()
@@ -54,8 +57,26 @@ final class ReceiveController: CameraBarcodeScannerDelegate {
             Task { @MainActor in
                 guard let self, !self.isComplete, self.activeTransport == nil else { return }
                 self.errorMessage = nil
-                self.statusText = "\(message) 继续低功耗蓝牙…"
-                self.phaseText = "低功耗蓝牙连接中"
+                if self.pendingPayload?.supportsBLE == true, let sid = self.sessionCode {
+                    let epoch = self.joinEpoch
+                    self.statusText = "\(message) 继续尝试点对点 Wi-Fi…"
+                    self.phaseText = "点对点 Wi-Fi 连接中"
+                    self.peer.startJoining(sessionCode: sid)
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 7_000_000_000)
+                        guard self.joinEpoch == epoch,
+                              !self.isComplete,
+                              self.activeTransport == nil else { return }
+                        self.peer.stop()
+                        self.phaseText = "低功耗蓝牙连接中"
+                        self.statusText = "IP 与点对点 Wi-Fi 均不可达，最后尝试低功耗蓝牙…"
+                        self.ble.connect(sessionCode: sid)
+                    }
+                } else {
+                    self.statusText = message
+                    self.phaseText = "Wi-Fi 连接失败"
+                    self.errorMessage = message
+                }
             }
         }
 
@@ -76,15 +97,10 @@ final class ReceiveController: CameraBarcodeScannerDelegate {
         ble.onFailed = { [weak self] message in
             Task { @MainActor in
                 guard let self, !self.isComplete, self.activeTransport == nil else { return }
-                self.errorMessage = nil
-                self.statusText = "\(message) 尝试点对点备用…"
-                self.phaseText = "点对点备用"
-                if let sid = self.sessionCode {
-                    self.peer.startJoining(sessionCode: sid)
-                } else {
-                    self.didJoin = false
-                    self.errorMessage = message
-                }
+                self.statusText = message
+                self.phaseText = "全部通道不可用"
+                self.didJoin = false
+                self.errorMessage = message
             }
         }
 
@@ -94,6 +110,10 @@ final class ReceiveController: CameraBarcodeScannerDelegate {
 
     func refreshReceivedCount() {
         receivedFileCount = ReceivedFileStore.storedFileCount()
+    }
+
+    func refreshLocalSSID() async {
+        localSSID = await WiFiNetworkIdentity.currentSSID()
     }
 
     func deleteAllReceivedFiles() {
@@ -133,10 +153,18 @@ final class ReceiveController: CameraBarcodeScannerDelegate {
         savedByteCount = 0
         fileName = nil
         lastRejectReason = nil
+        localSSID = nil
+        remoteSSID = nil
+        ssidMatchText = "尚未核验"
         phaseText = "扫描中"
         isScanning = true
         statusText = "扫描握手二维码… 通道切换后请扫最新二维码"
         scanner.start()
+        Task { @MainActor in
+            let ssid = await WiFiNetworkIdentity.currentSSID()
+            guard self.isScanning, self.sessionCode == nil else { return }
+            self.localSSID = ssid
+        }
     }
 
     func stop() {
@@ -165,6 +193,9 @@ final class ReceiveController: CameraBarcodeScannerDelegate {
         savedByteCount = 0
         fileName = nil
         lastRejectReason = nil
+        localSSID = nil
+        remoteSSID = nil
+        ssidMatchText = "尚未核验"
         errorMessage = nil
         phaseText = "空闲"
         statusText = "已重置，可重新扫码握手"
@@ -242,6 +273,7 @@ final class ReceiveController: CameraBarcodeScannerDelegate {
 
         didJoin = true
         pendingPayload = payload
+        remoteSSID = payload.ssid
         sessionCode = payload.sessionCode
         activeTransport = nil
         transferProgress = 0
@@ -253,18 +285,62 @@ final class ReceiveController: CameraBarcodeScannerDelegate {
         // Always tear down leftovers from the previous BLE/Wi‑Fi attempt.
         tearDownTransports()
 
-        // Keep Multipeer off during BLE scan — it contends for the same radio.
-        _ = epoch
+        phaseText = "正在确认 Wi-Fi"
+        statusText = "正在比较网段与 SSID…"
+        Task { @MainActor in
+            let localSSID = await WiFiNetworkIdentity.currentSSID()
+            guard self.joinEpoch == epoch, !self.isComplete else { return }
+            self.localSSID = localSSID
+            self.ssidMatchText = payload.ssid != nil && payload.ssid == localSSID
+                ? "一致 · 使用局域网"
+                : "不一致 · 使用蓝牙"
+            self.connect(payload, localSSID: localSSID)
+        }
+    }
+
+    private func connect(_ payload: HandshakePayload, localSSID: String?) {
         let hasLAN = payload.hostIPv4 != nil && (payload.hostPort ?? 0) > 0
-        if hasLAN, let ip = payload.hostIPv4, let port = payload.hostPort {
-            phaseText = "多通道连接中"
-            statusText = "已扫到 \(payload.sessionCode)。局域网 \(ip):\(port) + 蓝牙 OFT\(payload.sessionCode)…"
-            lan.connect(host: ip, port: port, sessionCode: payload.sessionCode)
-            ble.connect(sessionCode: payload.sessionCode)
-        } else {
+        let ip = payload.hostIPv4
+        let port = payload.hostPort
+        let sameSubnet = ip.map(LocalIPAddress.isOnLocalLANSubnet) ?? false
+        let hasLocalLAN = LocalIPAddress.primaryIPv4() != nil
+        let route = TransferRoutePolicy.choose(
+            payload: payload,
+            isSameSubnet: sameSubnet,
+            localSSID: localSSID,
+            hasLocalLAN: hasLocalLAN
+        )
+        print(
+            "[OFT-ROUTE] remote=\(ip ?? "nil"):\(port.map { String($0) } ?? "nil") "
+                + "local=\(LocalIPAddress.primaryIPv4() ?? "nil") subnet=\(sameSubnet) "
+                + "localSSID=\(localSSID ?? "nil") remoteSSID=\(payload.ssid ?? "nil") "
+                + "ssidMatch=\(payload.ssid != nil && payload.ssid == localSSID) "
+                + "route=\(String(describing: route))"
+        )
+
+        switch route {
+        case .lan:
+            if let ip, let port {
+                phaseText = "Wi-Fi 优先连接中"
+                statusText = "双方 SSID 一致（\(localSSID ?? "未知")），连接局域网 \(ip):\(port)…"
+                lan.connect(
+                    host: ip,
+                    port: port,
+                    sessionCode: payload.sessionCode,
+                    localSSID: localSSID
+                )
+            }
+        case .ble:
             phaseText = "低功耗蓝牙连接中"
-            statusText = "已扫到 \(payload.sessionCode)。查找蓝牙 OFT\(payload.sessionCode)…"
+            statusText = hasLAN
+                ? "SSID 不一致（本机：\(localSSID ?? "未读取")；对端：\(payload.ssid ?? "未提供")），使用蓝牙…"
+                : "二维码没有可核验的 Wi-Fi 端点，使用蓝牙 OFT\(payload.sessionCode)…"
             ble.connect(sessionCode: payload.sessionCode)
+        case .unavailable:
+            phaseText = "无法连接"
+            errorMessage = "双方不在同一 Wi-Fi，且发送端未提供蓝牙通道"
+            statusText = errorMessage ?? "无法连接"
+            didJoin = false
         }
     }
 

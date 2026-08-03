@@ -130,6 +130,11 @@ fun SendScreen(viewModel: SendViewModel, modifier: Modifier = Modifier) {
                         color = MaterialTheme.colorScheme.primary
                     )
                     if (state.endpoint.isNotEmpty()) Text(state.endpoint, fontSize = 12.sp, color = Color.Gray)
+                    Text(
+                        "本机 Wi-Fi：${state.localSSID ?: "未读取（将使用蓝牙）"}",
+                        fontSize = 12.sp,
+                        color = Color.Gray
+                    )
                 }
             }
         }
@@ -150,6 +155,9 @@ fun SendScreen(viewModel: SendViewModel, modifier: Modifier = Modifier) {
                     )
                     Text("${(state.progress * 100).toInt()}%", fontSize = 12.sp, color = Color.Gray)
                 }
+                Text("本机 SSID：${state.localSSID ?: "未读取"}", fontSize = 12.sp, color = Color.Gray)
+                Text("对端 SSID：${state.remoteSSID ?: "等待对端连接"}", fontSize = 12.sp, color = Color.Gray)
+                Text("SSID 核验：${state.ssidMatchText}", fontSize = 12.sp, color = Color.Gray)
                 state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         }

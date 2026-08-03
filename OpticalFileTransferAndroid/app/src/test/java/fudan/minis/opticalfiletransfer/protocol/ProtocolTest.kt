@@ -12,17 +12,49 @@ import org.junit.Test
 
 class ProtocolTest {
     @Test
-    fun oft2RoundTripMatchesAppleFormat() {
+    fun oft4RoundTripsFullUnicodeSsid() {
         val payload = HandshakePayload(
             sessionCode = "ABC12345",
             role = HandshakeRole.SENDER,
             syncCounter = 0,
             hostIPv4 = "192.168.1.10",
-            hostPort = 8080
+            hostPort = 8080,
+            supportsBLE = true,
+            ssid = "办公室 WiFi 📶"
         )
+        val wire = payload.wireString()
+        assertTrue(wire.startsWith("OFT4"))
+        assertEquals(payload, HandshakePayload.parse(wire))
+    }
 
-        assertEquals("OFT2ABC12345SC0A8010A1F90", payload.wireString())
-        assertEquals(payload, HandshakePayload.parse(payload.wireString()))
+    @Test
+    fun parsesOft4FullSsidWithoutChangingBase64Case() {
+        val parsed = HandshakePayload.parse(
+            "OFT4ABC12345S7C0A8010A1F900FT2ZmaWNlIFdpRmk"
+        )
+        assertEquals("ABC12345", parsed?.sessionCode)
+        assertEquals("192.168.1.10", parsed?.hostIPv4)
+        assertEquals(8080, parsed?.hostPort)
+        assertEquals("Office WiFi", parsed?.ssid)
+        assertEquals(true, parsed?.supportsBLE)
+    }
+
+    @Test
+    fun parsesOft3NetworkAndBleMetadata() {
+        val parsed = HandshakePayload.parse("OFT3ABC12345S7C0A8010A1F90ABC123")
+        assertEquals("ABC12345", parsed?.sessionCode)
+        assertEquals("192.168.1.10", parsed?.hostIPv4)
+        assertEquals(8080, parsed?.hostPort)
+        assertEquals("ABC123", parsed?.ssidFingerprint)
+        assertEquals(true, parsed?.supportsBLE)
+    }
+
+    @Test
+    fun parsesLegacyOft2AppleFormat() {
+        val parsed = HandshakePayload.parse("OFT2ABC12345SC0A8010A1F90")
+        assertEquals("ABC12345", parsed?.sessionCode)
+        assertEquals("192.168.1.10", parsed?.hostIPv4)
+        assertEquals(8080, parsed?.hostPort)
     }
 
     @Test

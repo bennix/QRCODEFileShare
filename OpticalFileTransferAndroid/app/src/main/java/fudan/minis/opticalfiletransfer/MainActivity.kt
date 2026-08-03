@@ -70,13 +70,13 @@ private fun AppRoot() {
                 .background(MaterialTheme.colorScheme.background)
                 .padding(28.dp)
         ) {
-            Text("需要附近设备权限", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Text("需要连接与扫码权限", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Text(
-                "相机用于扫描连接二维码；蓝牙权限用于无 Wi‑Fi 传输。文件只在设备之间直传。",
+                "相机用于扫描二维码；附近设备与位置信息只用于读取当前 Wi-Fi 名称及蓝牙备用传输。文件只在设备之间直传。",
                 modifier = Modifier.padding(vertical = 16.dp)
             )
             Button(onClick = { launcher.launch(missingPermissions.toTypedArray()) }) {
-                Text("允许相机与蓝牙")
+                Text("允许扫码、Wi-Fi 与蓝牙")
             }
             Text(
                 "若已永久拒绝，请在系统设置中为“光传文件”开启权限。",
@@ -123,11 +123,13 @@ private fun AppRoot() {
 
 private fun requiredRuntimePermissions(): List<String> = buildList {
     add(Manifest.permission.CAMERA)
+    add(Manifest.permission.ACCESS_FINE_LOCATION)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         add(Manifest.permission.BLUETOOTH_SCAN)
         add(Manifest.permission.BLUETOOTH_CONNECT)
         add(Manifest.permission.BLUETOOTH_ADVERTISE)
-    } else {
-        add(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        add(Manifest.permission.NEARBY_WIFI_DEVICES)
     }
 }

@@ -1,4 +1,5 @@
 import CryptoKit
+import dnssd
 import Foundation
 import Network
 
@@ -14,24 +15,34 @@ final class LANFileServer {
     var onProgress: ((Double) -> Void)?
     var onFinished: (() -> Void)?
     var onFailed: ((String) -> Void)?
+    var onSSIDVerified: ((String) -> Void)?
 
     private var listener: NWListener?
+    private var bonjourRegistration: DNSServiceRef?
     private var connection: NWConnection?
     private var fileURL: URL?
     private var sessionCode: String = ""
+    private var expectedSSID: String?
     private let queue = DispatchQueue(label: "oft.lan.server")
 
     @MainActor
-    func start(sessionCode: String, fileURL: URL) throws {
+    func start(
+        sessionCode: String,
+        fileURL: URL,
+        expectedSSID: String? = nil,
+        advertiseBonjour: Bool = true
+    ) throws {
         stop()
         self.sessionCode = sessionCode.uppercased()
         self.fileURL = fileURL
+        self.expectedSSID = expectedSSID.flatMap(WiFiNetworkIdentity.normalizedSSID)
         progress = 0
         lastError = nil
         port = 0
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        params.includePeerToPeer = true
         let listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] connection in
             self?.accept(connection)
@@ -44,6 +55,9 @@ final class LANFileServer {
                     if let p = listener.port?.rawValue {
                         self.port = p
                         self.isRunning = true
+                        if advertiseBonjour {
+                            self.publishBonjour(port: p)
+                        }
                         self.onLog?("局域网服务已启动，端口 \(p)")
                     }
                 case .failed(let error):
@@ -61,6 +75,10 @@ final class LANFileServer {
 
     @MainActor
     func stop() {
+        if let registration = bonjourRegistration {
+            DNSServiceRefDeallocate(registration)
+            bonjourRegistration = nil
+        }
         connection?.cancel()
         connection = nil
         listener?.cancel()
@@ -68,6 +86,47 @@ final class LANFileServer {
         isRunning = false
         port = 0
         progress = 0
+    }
+
+    private func publishBonjour(port: UInt16) {
+        if let registration = bonjourRegistration {
+            DNSServiceRefDeallocate(registration)
+            bonjourRegistration = nil
+        }
+
+        var registration: DNSServiceRef?
+        let name = TransferConstants.lanBonjourName(sessionCode: sessionCode)
+        let error = DNSServiceRegister(
+            &registration,
+            0,
+            0,
+            name,
+            TransferConstants.lanBonjourType,
+            nil,
+            nil,
+            port.bigEndian,
+            0,
+            nil,
+            { _, _, errorCode, registeredName, _, _, _ in
+                if errorCode == kDNSServiceErr_NoError {
+                    NSLog("[OFT-LAN] bonjour published=%@", registeredName.map(String.init(cString:)) ?? "unknown")
+                } else {
+                    NSLog("[OFT-LAN] bonjour callback failed=%d", errorCode)
+                }
+            },
+            nil
+        )
+        guard error == kDNSServiceErr_NoError, let registration else {
+            NSLog("[OFT-LAN] bonjour registration failed=%d", error)
+            return
+        }
+        let dispatchError = DNSServiceSetDispatchQueue(registration, queue)
+        guard dispatchError == kDNSServiceErr_NoError else {
+            NSLog("[OFT-LAN] bonjour dispatch failed=%d", dispatchError)
+            DNSServiceRefDeallocate(registration)
+            return
+        }
+        bonjourRegistration = registration
     }
 
     private func accept(_ connection: NWConnection) {
@@ -78,7 +137,7 @@ final class LANFileServer {
         }
         self.connection = connection
         connection.start(queue: queue)
-        receiveHello(on: connection)
+        receiveHello(on: connection, buffer: Data())
     }
 
     private func releaseClientConnection() {
@@ -87,32 +146,57 @@ final class LANFileServer {
         progress = 0
     }
 
-    private func receiveHello(on connection: NWConnection) {
-        connection.receive(minimumIncompleteLength: 10, maximumLength: 64) { [weak self] data, _, _, error in
+    private func receiveHello(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let error {
                 self.fail(Self.friendlyError(error))
                 return
             }
-            guard
-                let data,
-                let text = String(data: data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .uppercased(),
-                text.hasPrefix("OFTC"),
-                text.dropFirst(4).hasPrefix(self.sessionCode)
-            else {
-                self.lastError = "会话校验失败，请重新扫码"
-                Task { @MainActor in
-                    self.onLog?("会话校验失败，请重新扫码")
-                }
-                connection.cancel()
-                if self.connection === connection {
-                    self.connection = nil
-                }
+            var accumulated = buffer
+            if let data { accumulated.append(data) }
+            guard accumulated.count <= 256 else {
+                self.rejectHello(connection, reason: "握手信息过长")
                 return
             }
+            guard accumulated.contains(0x0A) || isComplete else {
+                self.receiveHello(on: connection, buffer: accumulated)
+                return
+            }
+            guard let lineEnd = accumulated.firstIndex(of: 0x0A),
+                  let text = String(data: accumulated[..<lineEnd], encoding: .utf8) else {
+                self.rejectHello(connection, reason: "握手格式无效")
+                return
+            }
+            let parts = text.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+            let expectedCode = "OFTC\(self.sessionCode)"
+            let receivedSSID = parts.count == 2 ? HandshakePayload.decodeSSID(String(parts[1])) : nil
+            let ssidMatches = self.expectedSSID == nil
+                ? receivedSSID == nil
+                : receivedSSID == self.expectedSSID
+            guard parts.first.map({ String($0).uppercased() }) == expectedCode, ssidMatches else {
+                self.rejectHello(
+                    connection,
+                    reason: ssidMatches ? "会话校验失败" : "SSID 不一致，拒绝局域网连接"
+                )
+                return
+            }
+            Task { @MainActor in
+                if let receivedSSID {
+                    self.onSSIDVerified?(receivedSSID)
+                }
+                self.onLog?("双方 SSID 已核验一致：\(self.expectedSSID ?? "未提供")")
+            }
             self.sendFile(over: connection)
+        }
+    }
+
+    private func rejectHello(_ connection: NWConnection, reason: String) {
+        lastError = reason
+        Task { @MainActor in self.onLog?(reason) }
+        connection.cancel()
+        if self.connection === connection {
+            self.connection = nil
         }
     }
 

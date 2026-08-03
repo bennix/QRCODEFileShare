@@ -16,6 +16,9 @@ final class SendController {
     var syncCounter: UInt16 = 0
     var endpointText = ""
     var channelText = ""
+    var localSSID: String?
+    var remoteSSID: String?
+    var ssidMatchText = "等待对端核验"
 
     private var sourceURL: URL?
     private var securityScoped = false
@@ -52,6 +55,15 @@ final class SendController {
                 self.statusText = "局域网不可用，继续等待蓝牙…"
             }
         }
+        lan.onSSIDVerified = { [weak self] ssid in
+            Task { @MainActor in
+                guard let self else { return }
+                self.remoteSSID = ssid
+                self.ssidMatchText = ssid == self.localSSID
+                    ? "一致 · 使用局域网"
+                    : "不一致 · 拒绝局域网"
+            }
+        }
 
         ble.onLog = { [weak self] message in
             Task { @MainActor in
@@ -73,6 +85,10 @@ final class SendController {
         }
     }
 
+    func refreshLocalSSID() async {
+        localSSID = await WiFiNetworkIdentity.currentSSID()
+    }
+
     func load(fileURL: URL) {
         stop()
         if securityScoped {
@@ -86,7 +102,8 @@ final class SendController {
         sessionCode = HandshakePayload.makeSessionCode()
         statusText = "已选 \(selectedFileName ?? "")。点击「开始握手发送」显示二维码。"
         errorMessage = nil
-        renderHandshakeQR()
+        // Do not expose a BLE-only handshake before the LAN listener has an endpoint.
+        currentQRImage = nil
     }
 
     func start() {
@@ -105,30 +122,37 @@ final class SendController {
         errorMessage = nil
         activeTransport = nil
         channelText = ""
+        currentQRImage = nil
         hostIPv4 = LocalIPAddress.primaryIPv4()
         hostPort = 0
+        localSSID = nil
+        remoteSSID = nil
+        ssidMatchText = "等待对端核验"
 
         // Hard reset all stacks before every host session.
         ble.stop()
         peer.stop()
         lan.stop()
 
-        ble.start(sessionCode: sessionCode, fileURL: sourceURL)
-        do {
-            try lan.start(sessionCode: sessionCode, fileURL: sourceURL)
-        } catch {
-            statusText = "局域网未启动，依赖蓝牙：\(error.localizedDescription)"
-        }
-
         Task { @MainActor in
+            self.localSSID = await WiFiNetworkIdentity.currentSSID()
+            guard self.isCurrent(epoch: startEpoch), self.activeTransport == nil else { return }
+            do {
+                try self.lan.start(
+                    sessionCode: self.sessionCode,
+                    fileURL: sourceURL,
+                    expectedSSID: self.localSSID
+                )
+            } catch {
+                self.statusText = "局域网未启动，依赖蓝牙：\(error.localizedDescription)"
+            }
             await self.waitForLANPort(epoch: startEpoch)
             guard self.isCurrent(epoch: startEpoch), self.activeTransport == nil else { return }
             self.publishEndpointStatus(prefix: "出示二维码。")
             self.startQRTimer()
             self.renderHandshakeQR()
             self.phaseText = "等待扫码握手"
-            // Do NOT start Multipeer here — it steals the Bluetooth radio and
-            // makes BLE advertising undiscoverable on macOS/iOS.
+            self.startPreferredTransports(epoch: startEpoch, fileURL: sourceURL)
         }
     }
 
@@ -143,7 +167,10 @@ final class SendController {
         phaseText = "空闲"
         endpointText = ""
         channelText = ""
+        currentQRImage = nil
         hostPort = 0
+        remoteSSID = nil
+        ssidMatchText = "等待对端核验"
         if selectedFileName != nil {
             statusText = "已停止。可重新开始握手发送。"
         }
@@ -165,11 +192,35 @@ final class SendController {
         hostIPv4 = LocalIPAddress.primaryIPv4()
     }
 
+    /// Give Apple peer-to-peer Wi-Fi/AWDL an exclusive discovery window before
+    /// enabling BLE. Running Multipeer and BLE advertising together is unreliable.
+    private func startPreferredTransports(epoch: UInt64, fileURL: URL) {
+        guard localSSID != nil, hostPort > 0 else {
+            peer.stop()
+            ble.start(sessionCode: sessionCode, fileURL: fileURL)
+            statusText = "无法读取本机 SSID，按规则不启用局域网，已使用蓝牙备用。"
+            return
+        }
+        ble.stop()
+        peer.startHosting(sessionCode: sessionCode, role: .sender, fileURL: fileURL)
+        statusText = "等待扫码：IP Wi-Fi 优先，随后尝试点对点 Wi-Fi；蓝牙最后备用。"
+
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 18_000_000_000)
+            guard self.isCurrent(epoch: epoch), self.activeTransport == nil else { return }
+            self.peer.stop()
+            self.ble.start(sessionCode: self.sessionCode, fileURL: fileURL)
+            self.phaseText = "等待扫码握手"
+            self.statusText = "Wi-Fi 等待窗口结束，已开启低功耗蓝牙备用；二维码仍然有效。"
+        }
+    }
+
     private func publishEndpointStatus(prefix: String) {
         if let ip = hostIPv4, hostPort > 0 {
+            print("[OFT-HANDSHAKE] publish host=\(ip) port=\(hostPort) ssid=\(localSSID ?? "none") ble=true")
             endpointText = "\(ip):\(hostPort)"
-            channelText = "局域网 + 蓝牙"
-            statusText = "\(prefix)有网走 \(endpointText)；无网看“蓝牙广播中 OFT…”。"
+            channelText = "SSID 一致走局域网 · 不一致走蓝牙"
+            statusText = "\(prefix)对方 SSID 与“\(localSSID ?? "未读取")”一致时走局域网，否则走蓝牙。"
         } else {
             endpointText = ""
             channelText = "低功耗蓝牙"
@@ -182,6 +233,8 @@ final class SendController {
         if activeTransport == nil {
             activeTransport = name
             stopQRTimer()
+            // The endpoint becomes stale as soon as one receiver claims this session.
+            currentQRImage = nil
         }
         guard hard else { return }
         if name != "lan" { lan.stop() }
@@ -209,14 +262,17 @@ final class SendController {
 
         let finishEpoch = epoch
         Task { @MainActor in
-            // Let BLE/LAN stacks settle after transport switch.
+            // Let the completed client connection close before accepting another scan.
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard self.isCurrent(epoch: finishEpoch) else { return }
-            self.rearmForNextReceiver(expectedEpoch: finishEpoch)
+            self.rearmForNextReceiver(
+                expectedEpoch: finishEpoch,
+                completedTransport: transport
+            )
         }
     }
 
-    private func rearmForNextReceiver(expectedEpoch: UInt64) {
+    private func rearmForNextReceiver(expectedEpoch: UInt64, completedTransport: String) {
         guard isCurrent(epoch: expectedEpoch), let sourceURL, !sessionCode.isEmpty else { return }
 
         epoch &+= 1
@@ -226,28 +282,45 @@ final class SendController {
         transferProgress = 0
         errorMessage = nil
         phaseText = "通道重置中"
-        hostPort = 0
+        currentQRImage = nil
+        remoteSSID = nil
+        ssidMatchText = "等待对端核验"
         hostIPv4 = LocalIPAddress.primaryIPv4()
 
-        // Full teardown then bring every path back — supports BLE→Wi‑Fi switch.
+        // BLE must be restarted after every transfer. A healthy LAN listener already
+        // supports sequential clients, so preserve its port after a LAN transfer.
         ble.stop()
         peer.stop()
-        lan.stop()
 
-        ble.start(sessionCode: sessionCode, fileURL: sourceURL)
-        do {
-            try lan.start(sessionCode: sessionCode, fileURL: sourceURL)
-        } catch {
-            statusText = "局域网重开失败，仍可走蓝牙：\(error.localizedDescription)"
+        let canReuseLAN = completedTransport == "lan" && lan.isRunning && lan.port > 0
+        if !canReuseLAN {
+            hostPort = 0
+            lan.stop()
         }
 
         Task { @MainActor in
+            self.localSSID = await WiFiNetworkIdentity.currentSSID()
+            guard self.isCurrent(epoch: rearmEpoch), self.activeTransport == nil else { return }
+            if canReuseLAN {
+                self.hostPort = self.lan.port
+            } else {
+                do {
+                    try self.lan.start(
+                        sessionCode: self.sessionCode,
+                        fileURL: sourceURL,
+                        expectedSSID: self.localSSID
+                    )
+                } catch {
+                    self.statusText = "局域网重开失败，仍可走蓝牙：\(error.localizedDescription)"
+                }
+            }
             await self.waitForLANPort(epoch: rearmEpoch)
             guard self.isCurrent(epoch: rearmEpoch), self.activeTransport == nil else { return }
             self.publishEndpointStatus(prefix: "可再次扫码。")
             self.phaseText = "等待下一台扫码"
             self.startQRTimer()
             self.renderHandshakeQR()
+            self.startPreferredTransports(epoch: rearmEpoch, fileURL: sourceURL)
         }
     }
 
@@ -284,7 +357,7 @@ final class SendController {
     private func describe(_ phase: PeerTransferPhase) -> String {
         switch phase {
         case .idle: "空闲"
-        case .advertising: "等待扫码（蓝牙已开）"
+        case .advertising: "点对点 Wi-Fi 等待扫码"
         case .browsing: "查找中"
         case .connecting: "点对点连接中"
         case .connected: "已连接（点对点）"
@@ -324,7 +397,10 @@ final class SendController {
             role: .sender,
             syncCounter: syncCounter,
             hostIPv4: hostIPv4,
-            hostPort: hostPort > 0 ? hostPort : nil
+            hostPort: hostPort > 0 ? hostPort : nil,
+            ssid: localSSID,
+            ssidFingerprint: localSSID.flatMap { WiFiNetworkIdentity.fingerprint(for: $0) },
+            supportsBLE: true
         )
         currentQRImage = QRCodeRenderer.handshakeImage(for: payload.wireString)
     }

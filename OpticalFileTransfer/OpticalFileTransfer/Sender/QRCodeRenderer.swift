@@ -9,10 +9,10 @@ import UIKit
 #endif
 
 enum QRCodeRenderer {
-    /// Handshake QR: keep payload tiny so module count stays ≤ 512 (version 1 = 441).
+    /// Handshake QR: OFT4 may grow to version 6 when an SSID uses all 32 bytes.
     static func handshakeImage(for text: String, dimension: CGFloat = 512) -> Image? {
         guard let data = text.data(using: .utf8) else { return nil }
-        // ECC M fits our 15-char alphanumeric handshake; keeps version 1.
+        // ECC M keeps useful damage resistance while allowing the OFT4 SSID field.
         guard let cgImage = cgImage(for: data, dimension: dimension, correctionLevel: "M") else {
             return nil
         }
@@ -27,9 +27,18 @@ enum QRCodeRenderer {
     }
 
     static func estimatedModuleCount(forText text: String) -> Int {
-        // Handshake payloads are forced into version-1 territory.
-        _ = text
-        return TransferConstants.qrModules
+        let bytes = text.lengthOfBytes(using: .utf8)
+        // Conservative byte-mode capacities at ECC M.
+        let side: Int
+        switch bytes {
+        case ...14: side = TransferConstants.qrVersion1Side
+        case ...26: side = TransferConstants.qrVersion2Side
+        case ...42: side = TransferConstants.qrVersion3Side
+        case ...62: side = TransferConstants.qrVersion4Side
+        case ...84: side = TransferConstants.qrVersion5Side
+        default: side = TransferConstants.qrVersion6Side
+        }
+        return side * side
     }
 
     static func cgImage(
@@ -45,10 +54,9 @@ enum QRCodeRenderer {
         let ciContext = CIContext(options: [.useSoftwareRenderer: false])
         guard let small = ciContext.createCGImage(output, from: output.extent) else { return nil }
 
-        // Handshake strings are sized for QR v1 (21×21=441 ≤ 512). Core Image may add a
-        // quiet zone, so pixel side can be slightly larger than 21 — still reject big codes.
+        // OFT4 is capped at QR v6 (41×41) for reliable phone-camera scanning.
         let nativeSide = max(small.width, 1)
-        guard nativeSide <= 32 else { return nil }
+        guard nativeSide <= TransferConstants.qrVersion6Side else { return nil }
 
         let target = max(Int(dimension.rounded()), nativeSide * 10)
         let scale = max(1, target / nativeSide)

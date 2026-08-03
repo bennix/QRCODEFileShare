@@ -134,6 +134,9 @@ fun ReceiveScreen(viewModel: ReceiveViewModel, modifier: Modifier = Modifier) {
                     }
                 }
                 Text(state.status, color = Color(0xFF4F5868))
+                Text("本机 SSID：${state.localSSID ?: "未读取"}", color = Color(0xFF687168), fontSize = 12.sp)
+                Text("对端 SSID：${state.remoteSSID ?: "等待扫码"}", color = Color(0xFF687168), fontSize = 12.sp)
+                Text("SSID 核验：${state.ssidMatchText}", color = Color(0xFF687168), fontSize = 12.sp)
                 if (state.isConnecting || state.progress > 0.0) {
                     LinearProgressIndicator(
                         progress = { state.progress.toFloat() },

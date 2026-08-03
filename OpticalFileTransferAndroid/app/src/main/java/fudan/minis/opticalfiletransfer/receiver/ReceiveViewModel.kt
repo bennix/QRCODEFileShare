@@ -8,6 +8,7 @@ import fudan.minis.opticalfiletransfer.protocol.HandshakeRole
 import fudan.minis.opticalfiletransfer.storage.ReceivedFileStore
 import fudan.minis.opticalfiletransfer.transport.ble.BleReceiver
 import fudan.minis.opticalfiletransfer.transport.lan.LanFileClient
+import fudan.minis.opticalfiletransfer.util.LocalNetwork
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +24,9 @@ data class ReceiveUiState(
     val isConnecting: Boolean = false,
     val isComplete: Boolean = false,
     val sessionCode: String? = null,
+    val localSSID: String? = null,
+    val remoteSSID: String? = null,
+    val ssidMatchText: String = "等待扫码",
     val status: String = "扫描发送端连接二维码",
     val phase: String = "空闲",
     val progress: Double = 0.0,
@@ -36,12 +40,16 @@ data class ReceiveUiState(
 
 class ReceiveViewModel(application: Application) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(
-        ReceiveUiState(receivedFileCount = ReceivedFileStore.count(application))
+        ReceiveUiState(
+            localSSID = LocalNetwork.currentSSID(application),
+            receivedFileCount = ReceivedFileStore.count(application)
+        )
     )
     val state: StateFlow<ReceiveUiState> = _state.asStateFlow()
 
     private val completed = AtomicBoolean(false)
     private var lanJob: Job? = null
+    private var attemptId = 0L
     private val bleReceiver = BleReceiver(
         context = application,
         onLog = { message -> _state.update { it.copy(status = message) } },
@@ -53,20 +61,32 @@ class ReceiveViewModel(application: Application) : AndroidViewModel(application)
         onFinished = { file -> complete(file.fileName, file.fileData, "低功耗蓝牙") },
         onError = { message ->
             if (!completed.get()) {
-                _state.update { it.copy(status = "$message；继续等待局域网", error = message) }
+                _state.update {
+                    it.copy(
+                        isConnecting = false,
+                        phase = "连接失败",
+                        status = message,
+                        error = message
+                    )
+                }
             }
         }
     )
 
     fun startScanning() {
+        attemptId += 1
         stopTransports()
         completed.set(false)
+        val localSSID = LocalNetwork.currentSSID(getApplication())
         _state.update {
             it.copy(
                 isScanning = true,
                 isConnecting = false,
                 isComplete = false,
                 sessionCode = null,
+                localSSID = localSSID,
+                remoteSSID = null,
+                ssidMatchText = "等待扫码",
                 phase = "扫描中",
                 progress = 0.0,
                 fileName = null,
@@ -80,6 +100,8 @@ class ReceiveViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopScanning() {
+        attemptId += 1
+        stopTransports()
         _state.update {
             it.copy(isScanning = false, phase = if (it.isComplete) "完成" else "空闲", status = "已停止扫描")
         }
@@ -96,44 +118,79 @@ class ReceiveViewModel(application: Application) : AndroidViewModel(application)
             _state.update { it.copy(rejectReason = "请扫描发送端二维码") }
             return
         }
+        val localSSID = LocalNetwork.currentSSID(getApplication())
+        val sameSSID = payload.ssid != null && payload.ssid == localSSID
+        val hasLAN = payload.hostIPv4 != null && payload.hostPort != null
+        val useLAN = hasLAN && sameSSID
+        val currentAttempt = attemptId
         _state.update {
             it.copy(
                 isScanning = false,
                 isConnecting = true,
                 sessionCode = payload.sessionCode,
-                phase = "多通道连接中",
-                status = "已扫到 ${payload.sessionCode}，正在连接…",
+                localSSID = localSSID,
+                remoteSSID = payload.ssid,
+                ssidMatchText = if (sameSSID) "一致 · 使用局域网" else "不一致 · 使用蓝牙",
+                phase = if (useLAN) "Wi-Fi 优先连接中" else "低功耗蓝牙连接中",
+                status = if (useLAN) {
+                    "双方 SSID 一致（${localSSID ?: "未知"}），正在连接局域网…"
+                } else {
+                    "SSID 不一致或无法读取，正在使用蓝牙…"
+                },
                 rejectReason = null,
                 error = null
             )
         }
         completed.set(false)
-        bleReceiver.connect(payload.sessionCode)
-        if (payload.hostIPv4 != null && payload.hostPort != null) {
+        if (useLAN) {
             lanJob = viewModelScope.launch(Dispatchers.IO) {
                 try {
                     val file = LanFileClient { progress ->
                         _state.update {
                             it.copy(progress = maxOf(it.progress, progress), phase = "局域网接收中")
                         }
-                    }.receive(payload.hostIPv4, payload.hostPort, payload.sessionCode)
+                    }.receive(payload.hostIPv4!!, payload.hostPort!!, payload.sessionCode, localSSID)
                     complete(file.fileName, file.fileData, "局域网")
                 } catch (error: Exception) {
-                    if (!completed.get()) {
+                    if (!completed.get() && currentAttempt == attemptId) {
+                        if (payload.supportsBLE) {
+                            bleReceiver.connect(payload.sessionCode)
+                        }
                         _state.update {
-                            it.copy(status = "局域网不可用，继续蓝牙连接…", error = null)
+                            it.copy(
+                                phase = if (payload.supportsBLE) "低功耗蓝牙连接中" else "连接失败",
+                                status = if (payload.supportsBLE) {
+                                    "局域网连接失败，正在回退蓝牙…"
+                                } else {
+                                    "局域网连接失败，发送端未提供蓝牙备用"
+                                },
+                                error = if (payload.supportsBLE) null else error.message
+                            )
                         }
                     }
                 }
+            }
+        } else if (payload.supportsBLE) {
+            bleReceiver.connect(payload.sessionCode)
+        } else {
+            _state.update {
+                it.copy(
+                    isConnecting = false,
+                    phase = "无法连接",
+                    status = "双方 SSID 不一致，且发送端未提供蓝牙通道",
+                    error = "没有可用传输通道"
+                )
             }
         }
     }
 
     fun reset() {
+        attemptId += 1
         stopTransports()
         completed.set(false)
         _state.value = ReceiveUiState(
             status = "已重置，可重新扫码",
+            localSSID = LocalNetwork.currentSSID(getApplication()),
             receivedFileCount = ReceivedFileStore.count(getApplication())
         )
     }

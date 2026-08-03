@@ -46,6 +46,7 @@ struct ReceiveView: View {
         .onAppear {
             controller.refreshReceivedCount()
         }
+        .task { await controller.refreshLocalSSID() }
         .onDisappear {
             controller.stop()
         }
@@ -70,7 +71,7 @@ struct ReceiveView: View {
                     }
                     mobileControls
                     mobileDeleteAction
-                    Text("有同一 Wi‑Fi 时走局域网；无网时使用蓝牙。连接后可移开二维码。")
+                    Text("SSID 完全一致时走局域网；不一致或无法读取时走蓝牙。连接后可移开二维码。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -134,6 +135,9 @@ struct ReceiveView: View {
             message: controller.statusText,
             metadata: [
                 controller.sessionCode.map { "会话  \($0)" },
+                "本机 SSID  \(controller.localSSID ?? "未读取")",
+                controller.remoteSSID.map { "对端 SSID  \($0)" },
+                "SSID 核验  \(controller.ssidMatchText)",
                 "已保存  \(controller.receivedFileCount) 个文件"
             ].compactMap { $0 },
             error: controller.errorMessage ?? controller.lastRejectReason
@@ -365,6 +369,15 @@ struct ReceiveView: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+            Text("本机 SSID：\(controller.localSSID ?? "未读取")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("对端 SSID：\(controller.remoteSSID ?? "等待扫码")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("SSID 核验：\(controller.ssidMatchText)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(controller.ssidMatchText.hasPrefix("一致") ? .green : .secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -479,7 +492,7 @@ struct ReceiveView: View {
     }
 
     private var desktopFootnote: some View {
-        Text("二维码只负责握手。有同一 Wi‑Fi 走局域网；无网走低功耗蓝牙（需两端打开蓝牙）。连上后移开二维码不影响。")
+        Text("二维码包含 IP、完整 SSID 和蓝牙会话。SSID 完全一致时走局域网；不一致或无法读取时走蓝牙。")
             .font(.caption2)
             .foregroundStyle(.tertiary)
             .frame(maxWidth: .infinity, alignment: .leading)

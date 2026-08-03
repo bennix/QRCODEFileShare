@@ -20,6 +20,7 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @SuppressLint("UnsafeOptInUsageError")
 @Composable
@@ -30,6 +31,8 @@ fun CameraQrScanner(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val active = remember { AtomicBoolean(true) }
+    val cameraProvider = remember { arrayOfNulls<ProcessCameraProvider>(1) }
     val scanner = remember {
         val options = BarcodeScannerOptions.Builder()
             .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
@@ -39,6 +42,8 @@ fun CameraQrScanner(
 
     DisposableEffect(Unit) {
         onDispose {
+            active.set(false)
+            cameraProvider[0]?.unbindAll()
             scanner.close()
             analysisExecutor.shutdown()
         }
@@ -54,6 +59,11 @@ fun CameraQrScanner(
                 providerFuture.addListener(
                     {
                         val provider = providerFuture.get()
+                        cameraProvider[0] = provider
+                        if (!active.get() || analysisExecutor.isShutdown) {
+                            provider.unbindAll()
+                            return@addListener
+                        }
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = surfaceProvider
                         }
@@ -78,7 +88,9 @@ fun CameraQrScanner(
                                         it.rawValue?.takeIf(String::isNotBlank)
                                     }
                                     val now = SystemClock.elapsedRealtime()
-                                    if (text != null && (text != lastText || now - lastScannedAt > 800)) {
+                                    if (active.get() && text != null &&
+                                        (text != lastText || now - lastScannedAt > 800)
+                                    ) {
                                         lastText = text
                                         lastScannedAt = now
                                         onCode(text)

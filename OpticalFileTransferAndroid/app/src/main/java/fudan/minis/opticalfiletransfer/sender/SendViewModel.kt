@@ -13,6 +13,8 @@ import fudan.minis.opticalfiletransfer.transport.lan.LanFileServer
 import fudan.minis.opticalfiletransfer.util.LocalNetwork
 import fudan.minis.opticalfiletransfer.util.QrCodeGenerator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,17 +30,23 @@ data class SendUiState(
     val status: String = "选择文件后显示连接二维码",
     val channel: String = "",
     val endpoint: String = "",
+    val localSSID: String? = null,
+    val remoteSSID: String? = null,
+    val ssidMatchText: String = "等待核验",
     val progress: Double = 0.0,
     val qrBitmap: Bitmap? = null,
     val error: String? = null
 )
 
 class SendViewModel(application: Application) : AndroidViewModel(application) {
-    private val _state = MutableStateFlow(SendUiState())
+    private val _state = MutableStateFlow(
+        SendUiState(localSSID = LocalNetwork.currentSSID(application))
+    )
     val state: StateFlow<SendUiState> = _state.asStateFlow()
 
     private var fileData: ByteArray? = null
     private var lanServer: LanFileServer? = null
+    private var bleStartJob: Job? = null
     private val bleSender = BleSender(
         context = application,
         onLog = { message -> _state.update { it.copy(status = message) } },
@@ -90,6 +98,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         }
         val fileName = _state.value.fileName ?: return
         stopTransports()
+        val localSSID = LocalNetwork.currentSSID(getApplication())
         val session = _state.value.sessionCode.ifEmpty { HandshakePayload.makeSessionCode() }
         _state.update {
             it.copy(
@@ -97,7 +106,10 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                 sessionCode = session,
                 progress = 0.0,
                 error = null,
-                status = "正在启动局域网与蓝牙…"
+                localSSID = localSSID,
+                remoteSSID = null,
+                ssidMatchText = "等待接收端核验",
+                status = "正在启动 Wi-Fi 优先连接…"
             )
         }
 
@@ -105,33 +117,61 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
             sessionCode = session,
             fileName = fileName,
             fileData = bytes,
+            expectedSSID = localSSID,
             onProgress = { progress ->
                 _state.update { it.copy(progress = maxOf(it.progress, progress), channel = "局域网") }
             },
-            onFinished = { finish("局域网") }
+            onFinished = { finish("局域网") },
+            onSSIDVerified = { ssid ->
+                _state.update {
+                    it.copy(remoteSSID = ssid, ssidMatchText = "一致 · 使用局域网")
+                }
+            }
         )
         lanServer = server
         try {
             val port = server.start()
-            val ip = LocalNetwork.primaryIPv4()
+            val ip = LocalNetwork.primaryIPv4(getApplication())
             val payload = HandshakePayload(
                 sessionCode = session,
                 role = HandshakeRole.SENDER,
                 syncCounter = 0,
                 hostIPv4 = ip,
-                hostPort = if (ip == null) null else port
+                hostPort = if (ip == null) null else port,
+                ssid = localSSID,
+                supportsBLE = true
             )
             val wire = payload.wireString()
             _state.update {
                 it.copy(
                     endpoint = if (ip == null) "" else "$ip:$port",
-                    channel = if (ip == null) "低功耗蓝牙" else "局域网 + 低功耗蓝牙",
+                    channel = if (ip == null || localSSID == null) "低功耗蓝牙" else "Wi-Fi 优先 · 蓝牙备用",
                     qrBitmap = QrCodeGenerator.create(wire),
-                    status = "出示二维码，等待接收端连接"
+                    status = if (ip != null && localSSID != null) {
+                        "二维码已包含 IP、SSID 与蓝牙信息；SSID 一致时优先局域网"
+                    } else {
+                        "无法读取完整 Wi-Fi 信息，使用蓝牙备用"
+                    }
                 )
             }
+            if (ip != null && localSSID != null) {
+                bleStartJob = viewModelScope.launch {
+                    delay(6_000)
+                    if (_state.value.isHosting) {
+                        bleSender.start(session, fileName, bytes)
+                        _state.update {
+                            it.copy(status = "Wi-Fi 等待窗口结束，蓝牙备用已开启")
+                        }
+                    }
+                }
+            } else {
+                bleSender.start(session, fileName, bytes)
+            }
         } catch (error: Exception) {
-            val payload = HandshakePayload(session, HandshakeRole.SENDER, 0, null, null)
+            val payload = HandshakePayload(
+                session, HandshakeRole.SENDER, 0, null, null,
+                supportsBLE = true, ssid = localSSID
+            )
             _state.update {
                 it.copy(
                     channel = "低功耗蓝牙",
@@ -139,8 +179,8 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                     status = "局域网不可用，等待蓝牙连接"
                 )
             }
+            bleSender.start(session, fileName, bytes)
         }
-        bleSender.start(session, fileName, bytes)
     }
 
     fun stop() {
@@ -151,6 +191,8 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                 progress = 0.0,
                 channel = "",
                 endpoint = "",
+                remoteSSID = null,
+                ssidMatchText = "等待核验",
                 qrBitmap = null,
                 status = if (it.fileName == null) "选择文件后显示连接二维码" else "已停止，可重新开始"
             )
@@ -170,6 +212,8 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun stopTransports() {
+        bleStartJob?.cancel()
+        bleStartJob = null
         lanServer?.stop()
         lanServer = null
         bleSender.stop()

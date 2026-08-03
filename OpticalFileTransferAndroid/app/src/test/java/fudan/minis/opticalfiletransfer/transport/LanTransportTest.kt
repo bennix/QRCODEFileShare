@@ -35,4 +35,26 @@ class LanTransportTest {
             server.stop()
         }
     }
+
+    @Test
+    fun requiresExactSsidForLanHandshake() {
+        val server = LanFileServer(
+            "ABC12345",
+            "sample.bin",
+            byteArrayOf(1, 2, 3),
+            expectedSSID = "Office WiFi"
+        )
+        val port = server.start()
+        try {
+            assertThrows(IllegalStateException::class.java) {
+                LanFileClient(connectTimeoutMillis = 1_000)
+                    .receive("127.0.0.1", port, "ABC12345", "Guest WiFi")
+            }
+            val received = LanFileClient(connectTimeoutMillis = 1_000)
+                .receive("127.0.0.1", port, "ABC12345", "Office WiFi")
+            assertArrayEquals(byteArrayOf(1, 2, 3), received.fileData)
+        } finally {
+            server.stop()
+        }
+    }
 }

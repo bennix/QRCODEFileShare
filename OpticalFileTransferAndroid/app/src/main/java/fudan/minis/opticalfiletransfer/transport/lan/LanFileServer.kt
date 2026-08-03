@@ -1,6 +1,7 @@
 package fudan.minis.opticalfiletransfer.transport.lan
 
 import fudan.minis.opticalfiletransfer.protocol.FileEnvelope
+import fudan.minis.opticalfiletransfer.protocol.HandshakePayload
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.ServerSocket
@@ -13,8 +14,10 @@ class LanFileServer(
     private val sessionCode: String,
     private val fileName: String,
     private val fileData: ByteArray,
+    private val expectedSSID: String? = null,
     private val onProgress: (Double) -> Unit = {},
-    private val onFinished: () -> Unit = {}
+    private val onFinished: () -> Unit = {},
+    private val onSSIDVerified: (String) -> Unit = {}
 ) {
     private val executor = Executors.newSingleThreadExecutor()
     private val running = AtomicBoolean(false)
@@ -48,9 +51,16 @@ class LanFileServer(
             val hello = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
                 .readLine()
                 ?.trim()
-                ?.uppercase(Locale.US)
             val expected = "OFTC${sessionCode.uppercase(Locale.US)}"
-            if (hello == null || !hello.startsWith(expected)) return
+            val parts = hello?.split('|', limit = 2) ?: return
+            val receivedSSID = parts.getOrNull(1)?.takeIf(String::isNotEmpty)
+                ?.let(HandshakePayload::decodeSSID)
+            val normalizedExpected = expectedSSID?.let(HandshakePayload::normalizeSSID)
+            val sessionMatches = parts.first().uppercase(Locale.US) == expected
+            val ssidMatches = if (normalizedExpected == null) receivedSSID == null
+                else normalizedExpected == receivedSSID
+            if (!sessionMatches || !ssidMatches) return
+            receivedSSID?.let(onSSIDVerified)
 
             val envelope = FileEnvelope.encode(fileName, fileData)
             onProgress(0.05)

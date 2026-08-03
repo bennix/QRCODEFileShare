@@ -20,6 +20,7 @@ struct SendView: View {
             onCompletion: handleImport
         )
         .onDisappear { controller.stop() }
+        .task { await controller.refreshLocalSSID() }
     }
 
     private func handleImport(_ result: Result<[URL], Error>) {
@@ -106,7 +107,10 @@ struct SendView: View {
             metadata: [
                 controller.sessionCode.isEmpty ? nil : "会话  \(controller.sessionCode)",
                 controller.channelText.isEmpty ? nil : "通道  \(controller.channelText)",
-                controller.endpointText.isEmpty ? nil : "地址  \(controller.endpointText)"
+                controller.endpointText.isEmpty ? nil : "地址  \(controller.endpointText)",
+                "本机 SSID  \(controller.localSSID ?? "未读取")",
+                controller.remoteSSID.map { "对端 SSID  \($0)" },
+                "SSID 核验  \(controller.ssidMatchText)"
             ].compactMap { $0 },
             error: controller.errorMessage
         )
@@ -130,7 +134,7 @@ struct SendView: View {
                     Text("连接码将在这里显示")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(TransferPalette.ink)
-                    Text("先选择要发送的文件")
+                    Text(controller.isHosting ? "正在准备 Wi-Fi 优先连接…" : "先选择文件，再点击开始发送")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -239,6 +243,15 @@ struct SendView: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
             }
+            Text("本机 SSID：\(controller.localSSID ?? "未读取（将使用蓝牙）")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("对端 SSID：\(controller.remoteSSID ?? "等待对端连接")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("SSID 核验：\(controller.ssidMatchText)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(controller.ssidMatchText.hasPrefix("一致") ? .green : .secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -258,7 +271,7 @@ struct SendView: View {
                     Image(systemName: "qrcode")
                         .font(.system(size: 48))
                         .foregroundStyle(.tertiary)
-                    Text("握手二维码（≤512 点）")
+                    Text(controller.isHosting ? "正在准备 Wi-Fi 优先连接…" : "点击开始后显示握手二维码")
                         .foregroundStyle(.tertiary)
                 }
             }
@@ -310,7 +323,7 @@ struct SendView: View {
     }
 
     private var desktopFootnote: some View {
-        Text("二维码仅握手。同时开局域网 / 点对点 / 低功耗蓝牙；无 Wi‑Fi 时走低功耗蓝牙（较慢）。谁先连上就走谁。")
+        Text("二维码包含 IP、完整 SSID 和蓝牙会话。SSID 完全一致时走局域网；不一致或无法读取时走蓝牙。")
             .font(.caption2)
             .foregroundStyle(.tertiary)
             .frame(maxWidth: .infinity, alignment: .leading)
